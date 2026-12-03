@@ -1,4 +1,5 @@
 import type { Item, Parameters, Result } from '../core/types'
+import { exclusionReason, isSpecComplete } from '../core/voucher'
 
 type Rect = { x: number; y: number; width: number; height: number }
 type Choice = { rect: Rect; width: number; height: number; rotated: boolean; short: number; long: number }
@@ -38,6 +39,11 @@ export function evaluate(items: Item[], parameters: Parameters): Result {
   const marks: Result['plot']['marks'] = []
   for (const entry of queue) {
     const { item } = entry
+    if (!isSpecComplete(item)) {
+      findings.push({ id: item.id, title: item.name, detail: exclusionReason(item), value: '资料不全', tone: 'warn' })
+      marks.push({ label: item.name, value: 0, limit: Math.max(0, entry.width * entry.height || 0) / 100, group: '资料不全' })
+      continue
+    }
     const fit = entry.width > 0 && entry.height > 0
       ? choose(spaces, entry.width, entry.height, item.values.grain === '锁定长边')
       : undefined

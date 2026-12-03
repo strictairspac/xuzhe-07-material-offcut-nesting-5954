@@ -1,12 +1,16 @@
+import { shallowRef } from 'vue'
 import { fields, seedRecords } from '../domain/records'
 import { controls } from '../domain/controls'
 import { readState, writeState } from './storage'
 import { createSnapshot } from './snapshots'
 import { validateFields } from './validation'
-import type { Item, Parameters, Role, State } from './types'
+import { classifyImport, isSpecComplete, snapshotItems } from './voucher'
+import type { ImportOutcome, Item, Parameters, Role, Snapshot, State, TrialSession, Voucher } from './types'
 
 export function createWorkspace() {
   let current: State = readState() ?? { items: structuredClone(seedRecords), runs: [], handoffs: [], role: 'operator' }
+  // 凭证另开试排的临时会话：不写入浏览器存储，退出页面即失效
+  const trial = shallowRef<TrialSession | undefined>(undefined)
   const observers = new Set<() => void>()
 
   function commit(next: State) {
@@ -58,6 +62,61 @@ export function createWorkspace() {
       if (current.handoffs.some(handoff => handoff.runId === runId)) return '这份记录已签发。'
       const handoffs = [{ runId, at: new Date().toISOString(), note: note.trim() }, ...current.handoffs]
       return commit({ ...current, handoffs })
+    },
+
+    // ---- 交接凭证导回 ----
+    importVoucher(voucher: Voucher): ImportOutcome {
+      const outcome = classifyImport(voucher, current.runs)
+      if (outcome.status !== 'archived') return outcome
+      const run: Snapshot = {
+        ...voucher.run,
+        sources: snapshotItems(voucher.run),
+        origin: { source: 'voucher', workspace: voucher.workspace, importedAt: new Date().toISOString() },
+      }
+      // 凭证原签发记录随单带回，仍以演算单号关联；本机另开的试排需另行签发
+      const handoffs = voucher.handoff && !current.handoffs.some(handoff => handoff.runId === run.id)
+        ? [{ ...voucher.handoff, runId: run.id }, ...current.handoffs]
+        : current.handoffs
+      const error = commit({ ...current, runs: [run, ...current.runs], handoffs })
+      if (error) return { status: 'invalid', reason: error }
+      return outcome
+    },
+
+    // ---- 从凭证另开试排：使用凭证携带的原规格，不动本机同号零件 ----
+    trialSession: () => trial.value,
+    openTrial(run: Snapshot): string {
+      const items = snapshotItems(run)
+      if (!items.length) return '这份凭证没有携带零件规格，无法另开试排。'
+      trial.value = {
+        fromRunId: run.id,
+        voucherWorkspace: run.origin?.workspace ?? '本机',
+        scenario: run.scenario,
+        parameters: { ...run.parameters },
+        items,
+      }
+      return ''
+    },
+    clearTrial() { trial.value = undefined },
+    updateTrialParameters(parameters: Parameters) {
+      if (trial.value) trial.value = { ...trial.value, parameters: { ...parameters } }
+    },
+    runTrial(): string {
+      if (!trial.value) return '没有进行中的凭证试排。'
+      if (current.role === 'reader') return '访客仅可查看已有结论。'
+      const session = trial.value
+      const error = validateFields(controls, session.parameters)
+      if (error) return error
+      try {
+        // 溯源到原凭证单号；生成新单号，算完后到锯房交接另行签发
+        const run = createSnapshot(session.items, session.parameters, session.scenario,
+          { fromRunId: session.fromRunId, voucher: session.voucherWorkspace })
+        const commitError = commit({ ...current, runs: [run, ...current.runs] })
+        if (!commitError) trial.value = undefined
+        const skipped = session.items.filter(item => !isSpecComplete(item))
+        return commitError || (skipped.length ? `已按凭证原规格试排；${skipped.map(item => item.name).join('、')} 规格不全未入版，原因见结果。` : '')
+      } catch {
+        return '演算未完成，请检查凭证参数。'
+      }
     },
   }
 }
